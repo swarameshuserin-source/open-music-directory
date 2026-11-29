@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate & Update 3-Letter Sharded Directory
+      - name: Validate & Update 3-Letter Sharded Directory (1-Account-1-User)
         uses: actions/github-script@v7
         with:
           script: |
@@ -40,11 +40,24 @@ jobs:
             const n = String(payload.n || '').trim().slice(0, 60);
             const g = String(payload.g || '').trim();
             const u = String(payload.u || '').trim();
+            const uLower = u.toLowerCase();
 
             const base = h.split('@')[0];
-            if (!h || !g || !u || u.toLowerCase() !== sender.toLowerCase() || !/^[a-z0-9]{3}[a-z0-9_.-]*$/.test(base)) {
+            if (!h || !g || !u || uLower !== sender.toLowerCase() || !/^[a-z0-9]{3}[a-z0-9_.-]*$/.test(base)) {
               await github.rest.issues.update({ ...context.repo, issue_number: issue.number, state: 'closed' });
               return;
+            }
+
+            // Enforce 1 GitHub Account = 1 Handle via owners/<first>/<username>.json
+            const ownerPath = path.join('owners', uLower[0], `${uLower}.json`);
+            if (fs.existsSync(ownerPath)) {
+              try {
+                const existingOwner = JSON.parse(fs.readFileSync(ownerPath, 'utf8'));
+                if (existingOwner.h && String(existingOwner.h).toLowerCase() !== h) {
+                  await github.rest.issues.update({ ...context.repo, issue_number: issue.number, state: 'closed' });
+                  return;
+                }
+              } catch (_) {}
             }
 
             const shardPath = path.join('directory', base[0], base.slice(0, 2), `${base.slice(0, 3)}.json`);
@@ -52,16 +65,19 @@ jobs:
             let shard = fs.existsSync(shardPath) ? JSON.parse(fs.readFileSync(shardPath, 'utf8')) : [];
             if (!Array.isArray(shard)) shard = [];
 
-            const takenByOther = shard.some(e => String(e.h || '').toLowerCase() === h && String(e.u || '').toLowerCase() !== u.toLowerCase());
+            const takenByOther = shard.some(e => String(e.h || '').toLowerCase() === h && String(e.u || '').toLowerCase() !== uLower);
             if (takenByOther) {
               await github.rest.issues.update({ ...context.repo, issue_number: issue.number, state: 'closed' });
               return;
             }
 
             const entry = { h, n: n || u, g, u };
-            const idx = shard.findIndex(e => String(e.u || '').toLowerCase() === u.toLowerCase());
+            const idx = shard.findIndex(e => String(e.u || '').toLowerCase() === uLower);
             if (idx >= 0) shard[idx] = entry; else shard.push(entry);
             fs.writeFileSync(shardPath, JSON.stringify(shard));
+
+            fs.mkdirSync(path.dirname(ownerPath), { recursive: true });
+            fs.writeFileSync(ownerPath, JSON.stringify(entry));
 
             await github.rest.issues.update({ ...context.repo, issue_number: issue.number, state: 'closed' });
 
@@ -69,5 +85,5 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add directory/
-          git diff --cached --quiet || (git commit -m "chore: register user in 3-letter shard" && git push)
+          git add directory/ owners/
+          git diff --cached --quiet || (git commit -m "chore: register user (1-account-1-user)" && git push)
