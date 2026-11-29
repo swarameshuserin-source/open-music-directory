@@ -1,8 +1,12 @@
-name: Register Prosperity User
+name: Register User in Open Music Directory
 
 on:
   issues:
     types: [opened]
+
+concurrency:
+  group: directory-write
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -13,110 +17,57 @@ jobs:
     if: startsWith(github.event.issue.title, 'REGISTER:')
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Validate and update directory.json
+      - name: Validate & Update 3-Letter Sharded Directory
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
+            const path = require('path');
             const issue = context.payload.issue;
-            const author = issue.user.login;
+            const sender = issue.user.login;
 
             let payload;
             try {
-              payload = JSON.parse(issue.body.trim());
+              payload = JSON.parse(issue.body);
             } catch (e) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: issue.number,
-                body: 'Invalid JSON payload. Closing issue.',
-              });
-              await github.rest.issues.update({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: issue.number,
-                state: 'closed',
-              });
+              await github.rest.issues.update({ ...context.repo, issue_number: issue.number, state: 'closed' });
               return;
             }
 
-            const handle = String(payload.h || '').trim().toLowerCase();
-            const name = String(payload.n || author).trim();
-            const gistId = String(payload.g || '').trim();
-            const username = String(payload.u || '').trim();
+            const h = String(payload.h || '').trim().toLowerCase();
+            const n = String(payload.n || '').trim().slice(0, 60);
+            const g = String(payload.g || '').trim();
+            const u = String(payload.u || '').trim();
 
-            if (!handle || !gistId || username.toLowerCase() !== author.toLowerCase()) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: issue.number,
-                body: 'Verification failed: issue author must match GitHub username and provide handle + gist_id.',
-              });
-              await github.rest.issues.update({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: issue.number,
-                state: 'closed',
-              });
+            const base = h.split('@')[0];
+            if (!h || !g || !u || u.toLowerCase() !== sender.toLowerCase() || !/^[a-z0-9]{3}[a-z0-9_.-]*$/.test(base)) {
+              await github.rest.issues.update({ ...context.repo, issue_number: issue.number, state: 'closed' });
               return;
             }
 
-            const dirPath = 'directory.json';
-            const list = fs.existsSync(dirPath) ? JSON.parse(fs.readFileSync(dirPath, 'utf8')) : [];
-            const existingIdx = list.findIndex(
-              (entry) => String(entry.u || '').toLowerCase() === author.toLowerCase()
-            );
-            const handleTaken = list.some(
-              (entry, idx) => idx !== existingIdx && String(entry.h || '').toLowerCase() === handle
-            );
+            const shardPath = path.join('directory', base[0], base.slice(0, 2), `${base.slice(0, 3)}.json`);
+            fs.mkdirSync(path.dirname(shardPath), { recursive: true });
+            let shard = fs.existsSync(shardPath) ? JSON.parse(fs.readFileSync(shardPath, 'utf8')) : [];
+            if (!Array.isArray(shard)) shard = [];
 
-            if (handleTaken) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: issue.number,
-                body: `Handle "${handle}" is already taken.`,
-              });
-              await github.rest.issues.update({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: issue.number,
-                state: 'closed',
-              });
+            const takenByOther = shard.some(e => String(e.h || '').toLowerCase() === h && String(e.u || '').toLowerCase() !== u.toLowerCase());
+            if (takenByOther) {
+              await github.rest.issues.update({ ...context.repo, issue_number: issue.number, state: 'closed' });
               return;
             }
 
-            const record = { h: handle, n: name, g: gistId, u: author };
-            if (existingIdx >= 0) {
-              list[existingIdx] = record;
-            } else {
-              list.push(record);
-            }
+            const entry = { h, n: n || u, g, u };
+            const idx = shard.findIndex(e => String(e.u || '').toLowerCase() === u.toLowerCase());
+            if (idx >= 0) shard[idx] = entry; else shard.push(entry);
+            fs.writeFileSync(shardPath, JSON.stringify(shard));
 
-            fs.writeFileSync(dirPath, JSON.stringify(list, null, 2) + '\n');
+            await github.rest.issues.update({ ...context.repo, issue_number: issue.number, state: 'closed' });
 
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: issue.number,
-              body: `Registered ${handle} successfully!`,
-            });
-            await github.rest.issues.update({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: issue.number,
-              state: 'closed',
-            });
-
-      - name: Commit updated directory.json
+      - name: Commit & Push
         run: |
-          git config user.name "prosperity-bot"
-          git config user.email "actions@github.com"
-          git add directory.json
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: register user in directory.json"
-            git push
-          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add directory/
+          git diff --cached --quiet || (git commit -m "chore: register user in 3-letter shard" && git push)
