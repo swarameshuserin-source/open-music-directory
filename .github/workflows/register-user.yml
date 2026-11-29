@@ -19,22 +19,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate & Update 3-Letter Sharded Directory (1-Account-1-User)
+      - name: Deep Validate & Update 3-Letter Sharded Directory
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
             const path = require('path');
             const issue = context.payload.issue;
-            const sender = issue.user.login;
+            const sender = String(issue.user?.login || '').trim();
+            const senderLower = sender.toLowerCase();
+
+            async function closeIssue() {
+              await github.rest.issues.update({ ...context.repo, issue_number: issue.number, state: 'closed' });
+            }
 
             let payload;
             try {
               payload = JSON.parse(issue.body);
             } catch (e) {
-              await github.rest.issues.update({ ...context.repo, issue_number: issue.number, state: 'closed' });
-              return;
+              return closeIssue();
             }
+            if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return closeIssue();
 
             const h = String(payload.h || '').trim().toLowerCase();
             const n = String(payload.n || '').trim().slice(0, 60);
@@ -42,24 +47,49 @@ jobs:
             const u = String(payload.u || '').trim();
             const uLower = u.toLowerCase();
 
-            const base = h.split('@')[0];
-            if (!h || !g || !u || uLower !== sender.toLowerCase() || !/^[a-z0-9]{3}[a-z0-9_.-]*$/.test(base)) {
-              await github.rest.issues.update({ ...context.repo, issue_number: issue.number, state: 'closed' });
-              return;
+            const parts = h.split('@');
+            const base = parts[0] || '';
+            const appDomain = parts[1] || '';
+
+            // 1. Identity, handle format (3-30 chars, no path traversal), and Gist ID format check
+            if (
+              !senderLower ||
+              uLower !== senderLower ||
+              !/^[a-z0-9]/.test(uLower) ||
+              parts.length !== 2 ||
+              !/^[a-z0-9]{3}[a-z0-9_.-]{0,27}$/.test(base) ||
+              base.includes('..') ||
+              !/^[a-z0-9_-]{2,30}$/.test(appDomain) ||
+              !/^[a-fA-F0-9]{20,40}$/.test(g)
+            ) {
+              return closeIssue();
             }
 
-            // Enforce 1 GitHub Account = 1 Handle via owners/<first>/<username>.json
+            // 2. Verify Gist actually exists, is public, is owned by sender, and holds library files
+            try {
+              const gist = await github.rest.gists.get({ gist_id: g });
+              const gistOwner = String(gist.data?.owner?.login || '').toLowerCase();
+              const files = gist.data?.files || {};
+              const hasLibFile = Boolean(files['manifest.json'] || files['prosperity_library.json']);
+              if (!gist.data?.public || gistOwner !== senderLower || !hasLibFile) {
+                return closeIssue();
+              }
+            } catch (_) {
+              return closeIssue();
+            }
+
+            // 3. Enforce 1 GitHub Account = 1 Handle
             const ownerPath = path.join('owners', uLower[0], `${uLower}.json`);
             if (fs.existsSync(ownerPath)) {
               try {
                 const existingOwner = JSON.parse(fs.readFileSync(ownerPath, 'utf8'));
                 if (existingOwner.h && String(existingOwner.h).toLowerCase() !== h) {
-                  await github.rest.issues.update({ ...context.repo, issue_number: issue.number, state: 'closed' });
-                  return;
+                  return closeIssue();
                 }
               } catch (_) {}
             }
 
+            // 4. Prevent handle hijacking inside 3-letter shard
             const shardPath = path.join('directory', base[0], base.slice(0, 2), `${base.slice(0, 3)}.json`);
             fs.mkdirSync(path.dirname(shardPath), { recursive: true });
             let shard = fs.existsSync(shardPath) ? JSON.parse(fs.readFileSync(shardPath, 'utf8')) : [];
@@ -67,8 +97,7 @@ jobs:
 
             const takenByOther = shard.some(e => String(e.h || '').toLowerCase() === h && String(e.u || '').toLowerCase() !== uLower);
             if (takenByOther) {
-              await github.rest.issues.update({ ...context.repo, issue_number: issue.number, state: 'closed' });
-              return;
+              return closeIssue();
             }
 
             const entry = { h, n: n || u, g, u };
@@ -79,11 +108,11 @@ jobs:
             fs.mkdirSync(path.dirname(ownerPath), { recursive: true });
             fs.writeFileSync(ownerPath, JSON.stringify(entry));
 
-            await github.rest.issues.update({ ...context.repo, issue_number: issue.number, state: 'closed' });
+            return closeIssue();
 
       - name: Commit & Push
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add directory/ owners/
-          git diff --cached --quiet || (git commit -m "chore: register user (1-account-1-user)" && git push)
+          git diff --cached --quiet || (git commit -m "chore: register user (verified gist + 1-account-1-user)" && git push)
